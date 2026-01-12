@@ -1,0 +1,18 @@
+[package]
+name = "rw007"
+version = "0.1.0"
+edition = "2021"
+authors = ["Andelf <andelf@gmail.com>"]
+description = "RW007 SPI WiFi module driver for embedded Rust"
+license = "MIT/Apache-2.0"
+repository = "https://github.com/hpmicro-rs/rw007"
+keywords = ["rw007", "wifi", "spi", "embedded", "no_std"]
+categories = ["embedded", "no-std", "hardware-support"]
+
+[dependencies]
+embedded-hal = "1.0.0"
+defmt = { version = "1.0.1", optional = true }
+
+[features]
+default = []
+defmt = ["dep:defmt"]
