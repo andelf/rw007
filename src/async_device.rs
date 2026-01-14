@@ -4,7 +4,7 @@
 
 use embassy_net_driver_channel as ch;
 use embassy_net_driver_channel::driver::HardwareAddress;
-use embedded_hal::digital::OutputPin;
+use embedded_hal::digital::{InputPin, OutputPin};
 use embedded_hal_async::spi::SpiDevice;
 
 use crate::async_control::Control;
@@ -61,12 +61,20 @@ pub type NetDriver<'a> = ch::Device<'a, MTU>;
 /// * `state` - Mutable reference to the driver state (should be static)
 /// * `spi` - SPI device for communication (implements `SpiDevice`)
 /// * `rst` - Reset pin (implements `OutputPin`)
+/// * `int` - INT/BUSY pin for device ready status (implements `InputPin`)
 ///
 /// # Returns
 /// A tuple of:
 /// * `NetDriver` - Network driver for use with `embassy_net::Stack`
 /// * `Control` - Handle for WiFi control operations
 /// * `Runner` - Background task runner (must be spawned)
+///
+/// # INT Pin Usage
+/// The INT pin is used to check if RW007 is ready for communication:
+/// - INT HIGH = RW007 is READY
+/// - INT LOW  = RW007 is BUSY
+///
+/// The driver waits for INT to go high before sending SPI commands.
 ///
 /// # Example
 /// ```ignore
@@ -76,7 +84,7 @@ pub type NetDriver<'a> = ch::Device<'a, MTU>;
 /// static STATE: StaticCell<State> = StaticCell::new();
 ///
 /// let state = STATE.init(State::new());
-/// let (device, control, runner) = new_async(state, spi, rst);
+/// let (device, control, runner) = new_async(state, spi, rst, int);
 ///
 /// // Spawn runner as a task
 /// spawner.spawn(wifi_task(runner)).unwrap();
@@ -88,20 +96,22 @@ pub type NetDriver<'a> = ch::Device<'a, MTU>;
 /// // Use device with embassy_net::Stack
 /// let stack = Stack::new(device, config, resources, seed);
 /// ```
-pub fn new<'a, SPI, RST>(
+pub fn new<'a, SPI, RST, INT>(
     state: &'a mut State,
     spi: SPI,
     rst: RST,
-) -> (NetDriver<'a>, Control<'a>, Runner<'a, SPI, RST>)
+    int: INT,
+) -> (NetDriver<'a>, Control<'a>, Runner<'a, SPI, RST, INT>)
 where
     SPI: SpiDevice,
     RST: OutputPin,
+    INT: InputPin,
 {
     // Create channel with zero MAC (will be set during init)
     let (ch_runner, device) = ch::new(&mut state.ch, HardwareAddress::Ethernet([0; 6]));
     let state_ch = ch_runner.state_runner();
 
-    let runner = Runner::new(ch_runner, state_ch, &state.shared, spi, rst);
+    let runner = Runner::new(ch_runner, state_ch, &state.shared, spi, rst, int);
     let control = Control::new(state_ch, &state.shared);
 
     (device, control, runner)
