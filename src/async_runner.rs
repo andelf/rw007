@@ -5,14 +5,25 @@
 //! - Sending ioctl commands from Control
 //! - Transmitting network packets from the stack
 //! - Receiving data and dispatching to appropriate handlers
+//!
+//! ## SPI Protocol
+//!
+//! RW007 uses a two-phase SPI protocol:
+//! - **Stage 1 (CMD)**: 16-byte command/response exchange
+//! - **Stage 2 (DATA)**: 16-byte header + variable length data
+//!
+//! Stage 2 requires two SPI transfers in the SAME CS cycle:
+//! 1. Transfer header (16 bytes) to get s2m_len
+//! 2. Transfer data (s2m_len bytes) based on the response
+//!
+//! This is why we use `SpiBus` + manual CS control instead of `SpiDevice`.
 
 use embassy_futures::select::{select, Either};
 use embassy_net_driver_channel as ch;
 use embassy_net_driver_channel::driver::LinkState;
 use embassy_time::{Duration, Timer, with_timeout};
 use embedded_hal::digital::{InputPin, OutputPin};
-use embedded_hal::spi::Operation;
-use embedded_hal_async::spi::SpiDevice;
+use embedded_hal_async::spi::SpiBus;
 
 use crate::async_ioctl::{PendingIoctl, Shared};
 use crate::commands::WifiEvent;
@@ -21,25 +32,61 @@ use crate::protocol::*;
 /// MTU for network packets
 pub const MTU: usize = 1514;
 
+/// Cache-line aligned buffer for DMA transfers (64-byte alignment for HPM6750)
+/// 
+/// This prevents cache invalidation from corrupting adjacent variables
+/// in async futures where local variables are stored in the future's state machine.
+#[repr(C, align(64))]
+struct AlignedBuffer<const N: usize>([u8; N]);
+
+impl<const N: usize> AlignedBuffer<N> {
+    const fn new() -> Self {
+        Self([0; N])
+    }
+}
+
+impl<const N: usize> core::ops::Deref for AlignedBuffer<N> {
+    type Target = [u8; N];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<const N: usize> core::ops::DerefMut for AlignedBuffer<N> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 /// Runner for the RW007 WiFi module
 ///
 /// This struct handles all async communication with the module.
 /// It should be spawned as a separate task using `runner.run()`.
-pub struct Runner<'a, SPI, RST, INT> {
+///
+/// ## Type Parameters
+/// - `SPI`: SPI bus (implements `SpiBus`)
+/// - `CS`: Chip select pin (implements `OutputPin`)
+/// - `RST`: Reset pin (implements `OutputPin`)
+/// - `INT`: Interrupt/busy pin (implements `InputPin`)
+pub struct Runner<'a, SPI, CS, RST, INT> {
     ch: ch::Runner<'a, MTU>,
     state_ch: ch::StateRunner<'a>,
     shared: &'a Shared,
     spi: SPI,
+    cs: CS,
     rst: RST,
     int: INT,
     seq: u16,
-    tx_buf: [u8; MAX_SPI_PACKET_SIZE],
-    rx_buf: [u8; MAX_SPI_PACKET_SIZE],
+    // DMA buffers are cache-line aligned to prevent cache invalidation
+    // from corrupting adjacent variables in the async future state machine
+    tx_buf: AlignedBuffer<MAX_SPI_PACKET_SIZE>,
+    rx_buf: AlignedBuffer<MAX_SPI_PACKET_SIZE>,
 }
 
-impl<'a, SPI, RST, INT> Runner<'a, SPI, RST, INT>
+impl<'a, SPI, CS, RST, INT> Runner<'a, SPI, CS, RST, INT>
 where
-    SPI: SpiDevice,
+    SPI: SpiBus,
+    CS: OutputPin,
     RST: OutputPin,
     INT: InputPin,
 {
@@ -49,6 +96,7 @@ where
         state_ch: ch::StateRunner<'a>,
         shared: &'a Shared,
         spi: SPI,
+        cs: CS,
         rst: RST,
         int: INT,
     ) -> Self {
@@ -57,12 +105,25 @@ where
             state_ch,
             shared,
             spi,
+            cs,
             rst,
             int,
             seq: 0,
-            tx_buf: [0u8; MAX_SPI_PACKET_SIZE],
-            rx_buf: [0u8; MAX_SPI_PACKET_SIZE],
+            tx_buf: AlignedBuffer::new(),
+            rx_buf: AlignedBuffer::new(),
         }
+    }
+    
+    /// Assert CS (pull low) with delay for RW007
+    async fn cs_low(&mut self) {
+        let _ = self.cs.set_low();
+        // RW007 needs ~1ms delay after CS assertion
+        Timer::after(Duration::from_millis(1)).await;
+    }
+    
+    /// Deassert CS (pull high)
+    fn cs_high(&mut self) {
+        let _ = self.cs.set_high();
     }
 
     /// Check if RW007 is ready (INT pin high = ready, low = busy)
@@ -338,6 +399,12 @@ where
     }
 
     /// Perform a two-phase SPI transfer (async version)
+    /// 
+    /// This implements the RT-Thread style two-phase protocol:
+    /// - Stage 1: CMD phase (16 bytes) - separate CS cycle
+    /// - Stage 2: DATA phase - header (16 bytes) + data in SAME CS cycle
+    ///   - Step 1: Transfer header, get s2m_len (CS stays low)
+    ///   - Step 2: Transfer data based on s2m_len (then release CS)
     async fn transfer(
         &mut self,
         tx_data: Option<(&[u8], DataType)>,
@@ -364,49 +431,65 @@ where
             defmt::trace!("transfer: INT not ready, continuing");
         }
 
-        // ========== Stage 1: Command Phase ==========
+        // ========== Stage 1: Command Phase (separate CS cycle) ==========
+        // NOTE: We use self.rx_buf instead of local variable to avoid DMA cache
+        // invalidation corrupting nearby stack variables (like `seq`).
         let cmd = MasterRequest::new_cmd(seq, m2s_len, true);
-        let mut resp = SlaveResponse::default();
 
         #[cfg(feature = "defmt")]
-        {
-            defmt::trace!("transfer: stage1 start");
-            defmt::debug!("TX cmd: {:02x}", cmd.as_bytes());
-        }
+        defmt::trace!("transfer: stage1 start");
 
-        self.spi
-            .transfer(resp.as_bytes_mut(), cmd.as_bytes())
-            .await
-            .map_err(|_| SpiError::Transfer)?;
+        // CS low -> transfer -> CS high
+        self.rx_buf[..SlaveResponse::SIZE].fill(0);
+        self.cs_low().await;
+        let result = self.spi.transfer(
+            &mut self.rx_buf[..SlaveResponse::SIZE], 
+            cmd.as_bytes()
+        ).await;
+        self.cs_high();
+        result.map_err(|_| SpiError::Transfer)?;
+
+        // Parse Stage 1 response from rx_buf
+        let stage1_magic1 = u32::from_le_bytes([self.rx_buf[8], self.rx_buf[9], self.rx_buf[10], self.rx_buf[11]]);
+        let stage1_magic2 = u32::from_le_bytes([self.rx_buf[12], self.rx_buf[13], self.rx_buf[14], self.rx_buf[15]]);
+        let stage1_phase = (self.rx_buf[1] >> 4) & 0x0F;
+        
+        let stage1_valid = stage1_magic1 == SLAVE_MAGIC1 && stage1_magic2 == SLAVE_MAGIC2;
+        let stage1_is_cmd = stage1_phase == SLAVE_CMD_PHASE;
 
         #[cfg(feature = "defmt")]
-        {
-            defmt::debug!("RX resp: {:02x}", resp.as_bytes_mut());
-            defmt::trace!("transfer: stage1 done, magic={:08x}", resp.get_magic1());
-        }
+        defmt::trace!("transfer: stage1 done, magic={:08x}", stage1_magic1);
 
         // Validate Stage 1 response
-        if !resp.is_valid() {
+        if !stage1_valid {
             #[cfg(feature = "defmt")]
             defmt::error!("Stage 1: invalid magic");
             return Err(SpiError::InvalidMagic);
         }
 
-        if !resp.is_cmd_phase() {
+        if !stage1_is_cmd {
             #[cfg(feature = "defmt")]
             defmt::error!("Stage 1: invalid phase");
             return Err(SpiError::InvalidPhase);
         }
 
-        // Short delay for slave to prepare
-        Timer::after(Duration::from_micros(100)).await;
+        // Wait for INT (slave ready for Stage 2)
+        // RT-Thread driver waits for RW007_SLAVE_INT event here
+        if !self.wait_ready_timeout(100).await {
+            #[cfg(feature = "defmt")]
+            defmt::trace!("transfer: INT timeout before stage2");
+        }
 
-        // ========== Stage 2: Data Phase ==========
-        // CRITICAL: Stage 2 header + data MUST be in the SAME CS cycle!
-        // Use SpiDevice::transaction with multiple Operations.
+        // ========== Stage 2: Data Phase (header + data in SAME CS cycle) ==========
+        // This is the KEY difference from our previous implementation!
+        // We must:
+        // 1. Transfer header (16 bytes), get s2m_len (CS stays LOW)
+        // 2. Transfer data based on s2m_len (then release CS)
+        //
+        // NOTE: We use self.rx_buf instead of a local variable to avoid DMA cache
+        // invalidation corrupting nearby stack variables (like `seq`).
 
-        let cmd = MasterRequest::new_data(seq, m2s_len, true);
-        let mut resp2 = SlaveResponse::default();
+        let cmd2 = MasterRequest::new_data(seq, m2s_len, true);
 
         // Prepare TX buffer with data payload
         self.tx_buf.fill(0);
@@ -417,59 +500,89 @@ where
                 .copy_from_slice(data);
         }
 
-        // Perform Stage 2 header + data in a SINGLE transaction (same CS cycle)
-        // This is critical for RW007 protocol!
-        let mut cmd_bytes = [0u8; MasterRequest::SIZE];
-        cmd_bytes.copy_from_slice(cmd.as_bytes());
+        // Stage 2 Step 1: Transfer header into self.rx_buf (CS stays low!)
+        // Using self.rx_buf[0..16] for the header response avoids stack corruption
+        self.rx_buf[..SlaveResponse::SIZE].fill(0);
+        self.cs_low().await;
+        let result = self.spi.transfer(
+            &mut self.rx_buf[..SlaveResponse::SIZE], 
+            cmd2.as_bytes()
+        ).await;
+        if result.is_err() {
+            self.cs_high();
+            return Err(SpiError::Transfer);
+        }
 
-        // Calculate initial transfer length based on m2s_len
-        // Note: Using large minimum causes timing issues - RW007 needs time to process
-        // Use actual m2s_len aligned to 4 bytes, minimum 64 for small responses
-        let initial_transfer_len = core::cmp::max((m2s_len as usize + 3) & !3, 64);
-
-        // Perform header + data in a single transaction
-        let mut ops: [Operation<'_, u8>; 2] = [
-            Operation::Transfer(resp2.as_bytes_mut(), &cmd_bytes),
-            Operation::Transfer(
-                &mut self.rx_buf[..initial_transfer_len],
-                &self.tx_buf[..initial_transfer_len],
-            ),
-        ];
-        self.spi
-            .transaction(&mut ops)
-            .await
-            .map_err(|_| SpiError::Transfer)?;
+        // Parse response from rx_buf - extract ALL needed values before reusing rx_buf
+        let resp_magic1 = u32::from_le_bytes([self.rx_buf[8], self.rx_buf[9], self.rx_buf[10], self.rx_buf[11]]);
+        let resp_magic2 = u32::from_le_bytes([self.rx_buf[12], self.rx_buf[13], self.rx_buf[14], self.rx_buf[15]]);
+        let resp_phase = (self.rx_buf[1] >> 4) & 0x0F;
+        let resp_flag = self.rx_buf[1] & 0x0F;
+        let resp_seq = u16::from_le_bytes([self.rx_buf[4], self.rx_buf[5]]);
+        let s2m_len_raw = u16::from_le_bytes([self.rx_buf[6], self.rx_buf[7]]) as usize;
+        let slave_tx_buf = self.rx_buf[2] & 0x0F;
+        
+        let is_valid = resp_magic1 == SLAVE_MAGIC1 && resp_magic2 == SLAVE_MAGIC2;
+        let is_data_phase = resp_phase == SLAVE_DATA_PHASE;
 
         #[cfg(feature = "defmt")]
-        defmt::trace!("Stage 2: resp={:02x}", resp2.as_bytes());
+        defmt::trace!("Stage 2 header: resp={:02x}", &self.rx_buf[..SlaveResponse::SIZE]);
 
         // Validate Stage 2 response
-        if !resp2.is_valid() || resp2.get_seq() != seq || !resp2.is_data_phase() {
+        if !is_valid || resp_seq != seq || !is_data_phase {
+            self.cs_high();
             #[cfg(feature = "defmt")]
-            defmt::error!("Stage 2: invalid response seq={} expect={}", resp2.get_seq(), seq);
+            defmt::error!("Stage 2: invalid response: valid={} seq={}/{} data_phase={}", 
+                is_valid, resp_seq, seq, is_data_phase);
             return Err(SpiError::InvalidPhase);
         }
-
-        // Get actual s2m_len for return value
-        let s2m_len = resp2.get_s2m_len() as usize;
-
-        // If slave has more data than initial_transfer_len, we truncated
-        #[cfg(feature = "defmt")]
-        if s2m_len > initial_transfer_len {
-            defmt::warn!(
-                "Stage 2: s2m_len={} > transfer_len={}, data truncated",
-                s2m_len,
-                initial_transfer_len
-            );
+        
+        // Calculate actual transfer length: max(m2s_len, s2m_len), aligned to 4 bytes
+        let mut max_data_len = m2s_len as usize;
+        
+        // Check slave data ready flag
+        if resp_flag & SLAVE_FLAG_SRDY != 0 {
+            max_data_len = m2s_len as usize;
+        }
+        
+        // Validate s2m_len
+        let s2m_len = if s2m_len_raw > MAX_SPI_PACKET_SIZE {
+            #[cfg(feature = "defmt")]
+            defmt::warn!("Stage 2: s2m_len={} > MAX, dropping", s2m_len_raw);
+            0
+        } else {
+            s2m_len_raw
+        };
+        
+        // Use larger of m2s_len and s2m_len
+        if s2m_len > max_data_len {
+            max_data_len = s2m_len;
         }
 
-        // Wait for RW007 to process the transfer
-        // Longer wait for larger transfers to avoid timing issues
-        let wait_us = 100 + (initial_transfer_len / 10) as u64;
-        Timer::after(Duration::from_micros(wait_us)).await;
+        // Stage 2 Step 2: Transfer data (then release CS)
+        // Align to 4 bytes as RT-Thread does
+        let transfer_len = (max_data_len + 3) & !3;
+        
+        #[cfg(feature = "defmt")]
+        defmt::trace!("Stage 2 data: s2m_len={} m2s_len={} transfer_len={}", s2m_len, m2s_len, transfer_len);
+
+        if transfer_len > 0 {
+            self.rx_buf[..transfer_len].fill(0);
+            let result = self.spi.transfer(
+                &mut self.rx_buf[..transfer_len],
+                &self.tx_buf[..transfer_len],
+            ).await;
+            self.cs_high();
+            result.map_err(|_| SpiError::Transfer)?;
+        } else {
+            self.cs_high();
+        }
+
+        // Wait for RW007 to process
+        Timer::after(Duration::from_micros(100)).await;
 
         // Determine result
-        let result = if resp2.slave_tx_buf() > 0 {
+        let result = if slave_tx_buf > 0 {
             TransferResult::Continue
         } else {
             TransferResult::Success

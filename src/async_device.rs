@@ -1,11 +1,22 @@
 //! Async device entry point for RW007 WiFi module
 //!
 //! This module provides the main entry point for creating the async driver.
+//!
+//! ## SPI Requirements
+//!
+//! This driver uses `SpiBus` + manual CS control (instead of `SpiDevice`)
+//! because RW007 requires Stage 2 data phase to be split into two SPI
+//! transfers within the SAME CS cycle:
+//! 1. Transfer header (16 bytes) to get s2m_len
+//! 2. Transfer data (s2m_len bytes) based on the response
+//!
+//! Using `SpiDevice::transaction` doesn't work because we need to know
+//! s2m_len from the first transfer before deciding the second transfer size.
 
 use embassy_net_driver_channel as ch;
 use embassy_net_driver_channel::driver::HardwareAddress;
 use embedded_hal::digital::{InputPin, OutputPin};
-use embedded_hal_async::spi::SpiDevice;
+use embedded_hal_async::spi::SpiBus;
 
 use crate::async_control::Control;
 use crate::async_ioctl::Shared;
@@ -59,7 +70,8 @@ pub type NetDriver<'a> = ch::Device<'a, MTU>;
 ///
 /// # Arguments
 /// * `state` - Mutable reference to the driver state (should be static)
-/// * `spi` - SPI device for communication (implements `SpiDevice`)
+/// * `spi` - SPI bus for communication (implements `SpiBus`)
+/// * `cs` - Chip select pin (implements `OutputPin`)
 /// * `rst` - Reset pin (implements `OutputPin`)
 /// * `int` - INT/BUSY pin for device ready status (implements `InputPin`)
 ///
@@ -68,6 +80,13 @@ pub type NetDriver<'a> = ch::Device<'a, MTU>;
 /// * `NetDriver` - Network driver for use with `embassy_net::Stack`
 /// * `Control` - Handle for WiFi control operations
 /// * `Runner` - Background task runner (must be spawned)
+///
+/// # Why SpiBus instead of SpiDevice?
+/// RW007 Stage 2 requires two SPI transfers in the SAME CS cycle:
+/// 1. Transfer header (16 bytes) to get s2m_len (CS stays LOW)
+/// 2. Transfer data (s2m_len bytes) based on the response (then release CS)
+///
+/// This requires manual CS control, which `SpiDevice` doesn't provide.
 ///
 /// # INT Pin Usage
 /// The INT pin is used to check if RW007 is ready for communication:
@@ -84,7 +103,7 @@ pub type NetDriver<'a> = ch::Device<'a, MTU>;
 /// static STATE: StaticCell<State> = StaticCell::new();
 ///
 /// let state = STATE.init(State::new());
-/// let (device, control, runner) = new_async(state, spi, rst, int);
+/// let (device, control, runner) = new_async(state, spi, cs, rst, int);
 ///
 /// // Spawn runner as a task
 /// spawner.spawn(wifi_task(runner)).unwrap();
@@ -96,14 +115,16 @@ pub type NetDriver<'a> = ch::Device<'a, MTU>;
 /// // Use device with embassy_net::Stack
 /// let stack = Stack::new(device, config, resources, seed);
 /// ```
-pub fn new<'a, SPI, RST, INT>(
+pub fn new<'a, SPI, CS, RST, INT>(
     state: &'a mut State,
     spi: SPI,
+    cs: CS,
     rst: RST,
     int: INT,
-) -> (NetDriver<'a>, Control<'a>, Runner<'a, SPI, RST, INT>)
+) -> (NetDriver<'a>, Control<'a>, Runner<'a, SPI, CS, RST, INT>)
 where
-    SPI: SpiDevice,
+    SPI: SpiBus,
+    CS: OutputPin,
     RST: OutputPin,
     INT: InputPin,
 {
@@ -111,7 +132,7 @@ where
     let (ch_runner, device) = ch::new(&mut state.ch, HardwareAddress::Ethernet([0; 6]));
     let state_ch = ch_runner.state_runner();
 
-    let runner = Runner::new(ch_runner, state_ch, &state.shared, spi, rst, int);
+    let runner = Runner::new(ch_runner, state_ch, &state.shared, spi, cs, rst, int);
     let control = Control::new(state_ch, &state.shared);
 
     (device, control, runner)
