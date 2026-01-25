@@ -21,7 +21,7 @@
 use embassy_futures::select::{select, Either};
 use embassy_net_driver_channel as ch;
 use embassy_net_driver_channel::driver::LinkState;
-use embassy_time::{Duration, Timer, with_timeout};
+use embassy_time::{with_timeout, Duration, Timer};
 use embedded_hal::digital::{InputPin, OutputPin};
 use embedded_hal_async::spi::SpiBus;
 
@@ -33,7 +33,7 @@ use crate::protocol::*;
 pub const MTU: usize = 1514;
 
 /// Cache-line aligned buffer for DMA transfers (64-byte alignment for HPM6750)
-/// 
+///
 /// This prevents cache invalidation from corrupting adjacent variables
 /// in async futures where local variables are stored in the future's state machine.
 #[repr(C, align(64))]
@@ -113,14 +113,14 @@ where
             rx_buf: AlignedBuffer::new(),
         }
     }
-    
+
     /// Assert CS (pull low) with delay for RW007
     async fn cs_low(&mut self) {
         let _ = self.cs.set_low();
         // RW007 needs ~1ms delay after CS assertion
         Timer::after(Duration::from_millis(1)).await;
     }
-    
+
     /// Deassert CS (pull high)
     fn cs_high(&mut self) {
         let _ = self.cs.set_high();
@@ -219,7 +219,7 @@ where
         // This is critical - RT-Thread driver does the same
         #[cfg(feature = "defmt")]
         defmt::debug!("RW007: waiting for INT ready...");
-        
+
         if !self.wait_ready_timeout(2000).await {
             #[cfg(feature = "defmt")]
             defmt::warn!("RW007: INT ready timeout, continuing anyway");
@@ -259,9 +259,9 @@ where
         defmt::info!("ioctl: transfer result={:?}", result.is_ok());
 
         match result {
-            Ok((resp_len, _)) => {
+            Ok((_resp_len, _)) => {
                 #[cfg(feature = "defmt")]
-                defmt::info!("ioctl: cmd sent, resp_len={}", resp_len);
+                defmt::info!("ioctl: cmd sent, resp_len={}", _resp_len);
 
                 // Wait for response with timeout
                 let mut attempts = 0;
@@ -399,7 +399,7 @@ where
     }
 
     /// Perform a two-phase SPI transfer (async version)
-    /// 
+    ///
     /// This implements the RT-Thread style two-phase protocol:
     /// - Stage 1: CMD phase (16 bytes) - separate CS cycle
     /// - Stage 2: DATA phase - header (16 bytes) + data in SAME CS cycle
@@ -442,18 +442,28 @@ where
         // CS low -> transfer -> CS high
         self.rx_buf[..SlaveResponse::SIZE].fill(0);
         self.cs_low().await;
-        let result = self.spi.transfer(
-            &mut self.rx_buf[..SlaveResponse::SIZE], 
-            cmd.as_bytes()
-        ).await;
+        let result = self
+            .spi
+            .transfer(&mut self.rx_buf[..SlaveResponse::SIZE], cmd.as_bytes())
+            .await;
         self.cs_high();
         result.map_err(|_| SpiError::Transfer)?;
 
         // Parse Stage 1 response from rx_buf
-        let stage1_magic1 = u32::from_le_bytes([self.rx_buf[8], self.rx_buf[9], self.rx_buf[10], self.rx_buf[11]]);
-        let stage1_magic2 = u32::from_le_bytes([self.rx_buf[12], self.rx_buf[13], self.rx_buf[14], self.rx_buf[15]]);
+        let stage1_magic1 = u32::from_le_bytes([
+            self.rx_buf[8],
+            self.rx_buf[9],
+            self.rx_buf[10],
+            self.rx_buf[11],
+        ]);
+        let stage1_magic2 = u32::from_le_bytes([
+            self.rx_buf[12],
+            self.rx_buf[13],
+            self.rx_buf[14],
+            self.rx_buf[15],
+        ]);
         let stage1_phase = (self.rx_buf[1] >> 4) & 0x0F;
-        
+
         let stage1_valid = stage1_magic1 == SLAVE_MAGIC1 && stage1_magic2 == SLAVE_MAGIC2;
         let stage1_is_cmd = stage1_phase == SLAVE_CMD_PHASE;
 
@@ -504,47 +514,65 @@ where
         // Using self.rx_buf[0..16] for the header response avoids stack corruption
         self.rx_buf[..SlaveResponse::SIZE].fill(0);
         self.cs_low().await;
-        let result = self.spi.transfer(
-            &mut self.rx_buf[..SlaveResponse::SIZE], 
-            cmd2.as_bytes()
-        ).await;
+        let result = self
+            .spi
+            .transfer(&mut self.rx_buf[..SlaveResponse::SIZE], cmd2.as_bytes())
+            .await;
         if result.is_err() {
             self.cs_high();
             return Err(SpiError::Transfer);
         }
 
         // Parse response from rx_buf - extract ALL needed values before reusing rx_buf
-        let resp_magic1 = u32::from_le_bytes([self.rx_buf[8], self.rx_buf[9], self.rx_buf[10], self.rx_buf[11]]);
-        let resp_magic2 = u32::from_le_bytes([self.rx_buf[12], self.rx_buf[13], self.rx_buf[14], self.rx_buf[15]]);
+        let resp_magic1 = u32::from_le_bytes([
+            self.rx_buf[8],
+            self.rx_buf[9],
+            self.rx_buf[10],
+            self.rx_buf[11],
+        ]);
+        let resp_magic2 = u32::from_le_bytes([
+            self.rx_buf[12],
+            self.rx_buf[13],
+            self.rx_buf[14],
+            self.rx_buf[15],
+        ]);
         let resp_phase = (self.rx_buf[1] >> 4) & 0x0F;
         let resp_flag = self.rx_buf[1] & 0x0F;
         let resp_seq = u16::from_le_bytes([self.rx_buf[4], self.rx_buf[5]]);
         let s2m_len_raw = u16::from_le_bytes([self.rx_buf[6], self.rx_buf[7]]) as usize;
         let slave_tx_buf = self.rx_buf[2] & 0x0F;
-        
+
         let is_valid = resp_magic1 == SLAVE_MAGIC1 && resp_magic2 == SLAVE_MAGIC2;
         let is_data_phase = resp_phase == SLAVE_DATA_PHASE;
 
         #[cfg(feature = "defmt")]
-        defmt::trace!("Stage 2 header: resp={:02x}", &self.rx_buf[..SlaveResponse::SIZE]);
+        defmt::trace!(
+            "Stage 2 header: resp={:02x}",
+            &self.rx_buf[..SlaveResponse::SIZE]
+        );
 
         // Validate Stage 2 response
         if !is_valid || resp_seq != seq || !is_data_phase {
             self.cs_high();
             #[cfg(feature = "defmt")]
-            defmt::error!("Stage 2: invalid response: valid={} seq={}/{} data_phase={}", 
-                is_valid, resp_seq, seq, is_data_phase);
+            defmt::error!(
+                "Stage 2: invalid response: valid={} seq={}/{} data_phase={}",
+                is_valid,
+                resp_seq,
+                seq,
+                is_data_phase
+            );
             return Err(SpiError::InvalidPhase);
         }
-        
+
         // Calculate actual transfer length: max(m2s_len, s2m_len), aligned to 4 bytes
         let mut max_data_len = m2s_len as usize;
-        
+
         // Check slave data ready flag
         if resp_flag & SLAVE_FLAG_SRDY != 0 {
             max_data_len = m2s_len as usize;
         }
-        
+
         // Validate s2m_len
         let s2m_len = if s2m_len_raw > MAX_SPI_PACKET_SIZE {
             #[cfg(feature = "defmt")]
@@ -553,7 +581,7 @@ where
         } else {
             s2m_len_raw
         };
-        
+
         // Use larger of m2s_len and s2m_len
         if s2m_len > max_data_len {
             max_data_len = s2m_len;
@@ -562,16 +590,24 @@ where
         // Stage 2 Step 2: Transfer data (then release CS)
         // Align to 4 bytes as RT-Thread does
         let transfer_len = (max_data_len + 3) & !3;
-        
+
         #[cfg(feature = "defmt")]
-        defmt::trace!("Stage 2 data: s2m_len={} m2s_len={} transfer_len={}", s2m_len, m2s_len, transfer_len);
+        defmt::trace!(
+            "Stage 2 data: s2m_len={} m2s_len={} transfer_len={}",
+            s2m_len,
+            m2s_len,
+            transfer_len
+        );
 
         if transfer_len > 0 {
             self.rx_buf[..transfer_len].fill(0);
-            let result = self.spi.transfer(
-                &mut self.rx_buf[..transfer_len],
-                &self.tx_buf[..transfer_len],
-            ).await;
+            let result = self
+                .spi
+                .transfer(
+                    &mut self.rx_buf[..transfer_len],
+                    &self.tx_buf[..transfer_len],
+                )
+                .await;
             self.cs_high();
             result.map_err(|_| SpiError::Transfer)?;
         } else {
@@ -613,8 +649,10 @@ where
 
             // Shift data to beginning of buffer (remove header)
             let actual_len = data_len.min(len - DataPacketHeader::SIZE);
-            self.rx_buf
-                .copy_within(DataPacketHeader::SIZE..DataPacketHeader::SIZE + actual_len, 0);
+            self.rx_buf.copy_within(
+                DataPacketHeader::SIZE..DataPacketHeader::SIZE + actual_len,
+                0,
+            );
 
             Ok((actual_len, data_type, result))
         } else {

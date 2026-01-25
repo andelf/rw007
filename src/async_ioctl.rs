@@ -149,9 +149,8 @@ impl Shared {
 
     /// Check if there's a pending ioctl (non-blocking)
     pub fn has_pending_ioctl(&self) -> bool {
-        self.inner.lock(|inner| {
-            matches!(inner.borrow().ioctl, IoctlState::Pending(_))
-        })
+        self.inner
+            .lock(|inner| matches!(inner.borrow().ioctl, IoctlState::Pending(_)))
     }
 
     // ========== Initialization synchronization ==========

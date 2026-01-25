@@ -78,7 +78,7 @@ pub mod async_runner;
 pub use commands::{Command, WifiEvent};
 pub use device::{Rw007, TransferResult};
 pub use error::Error;
-pub use protocol::{DataType, DataPacketHeader, MasterRequest, SlaveResponse};
+pub use protocol::{DataPacketHeader, DataType, MasterRequest, SlaveResponse};
 pub use protocol::{
     MASTER_CMD_PHASE, MASTER_DATA_PHASE, MASTER_FLAG_MRDY, MASTER_MAGIC1, MASTER_MAGIC2,
     MAX_SPI_PACKET_SIZE, SLAVE_CMD_PHASE, SLAVE_DATA_PHASE, SLAVE_FLAG_SRDY, SLAVE_MAGIC1,

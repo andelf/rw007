@@ -100,8 +100,8 @@ impl Ssid {
         }
     }
 
-    /// Create SSID from string
-    pub fn from_str(s: &str) -> Self {
+    /// Create SSID from string slice
+    pub fn from_string(s: &str) -> Self {
         let mut ssid = Self::new();
         let bytes = s.as_bytes();
         let copy_len = bytes.len().min(32);
@@ -277,15 +277,17 @@ impl ScanResults {
     /// Create empty scan results
     pub const fn new() -> Self {
         Self {
-            results: [const { ScanResult {
-                ssid: Ssid::new(),
-                bssid: [0u8; 6],
-                security: Security::Open,
-                band: Band::Band2_4GHz,
-                channel: 0,
-                rssi: 0,
-                hidden: false,
-            } }; MAX_SCAN_RESULTS],
+            results: [const {
+                ScanResult {
+                    ssid: Ssid::new(),
+                    bssid: [0u8; 6],
+                    security: Security::Open,
+                    band: Band::Band2_4GHz,
+                    channel: 0,
+                    rssi: 0,
+                    hidden: false,
+                }
+            }; MAX_SCAN_RESULTS],
             count: 0,
         }
     }

@@ -275,7 +275,7 @@ impl JoinParams {
             band: Band::Band2_4GHz,
             channel: 0,
             bssid: [0xFF; 6], // Broadcast BSSID = any
-            ssid: Ssid::from_str(ssid),
+            ssid: Ssid::from_string(ssid),
             password: [0u8; 32],
             password_len: 0,
         };

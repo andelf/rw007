@@ -110,8 +110,7 @@ where
         delay: &mut D,
         timeout_ms: u32,
     ) -> Result<(), Error<SpiError>> {
-        let iterations = timeout_ms / 1;
-        for _ in 0..iterations {
+        for _ in 0..timeout_ms {
             if self.int.is_low().unwrap_or(false) {
                 return Ok(());
             }
@@ -181,11 +180,7 @@ where
             {
                 let magic1 = resp.get_magic1();
                 let magic2 = resp.get_magic2();
-                defmt::error!(
-                    "Stage 1: Invalid magic: {:08x} {:08x}",
-                    magic1,
-                    magic2
-                );
+                defmt::error!("Stage 1: Invalid magic: {:08x} {:08x}", magic1, magic2);
             }
             return Err(Error::InvalidMagic);
         }
@@ -291,14 +286,14 @@ where
 
         if len >= DataPacketHeader::SIZE {
             // Parse header
-            let data_len =
-                u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            let data_len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
             let data_type_raw = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
             let data_type = DataType::try_from(data_type_raw).unwrap_or(DataType::StaEthData);
 
             let copy_len = core::cmp::min(data_len, rx_buf.len());
             let copy_len = core::cmp::min(copy_len, len - DataPacketHeader::SIZE);
-            rx_buf[..copy_len].copy_from_slice(&buf[DataPacketHeader::SIZE..DataPacketHeader::SIZE + copy_len]);
+            rx_buf[..copy_len]
+                .copy_from_slice(&buf[DataPacketHeader::SIZE..DataPacketHeader::SIZE + copy_len]);
 
             Ok((copy_len, data_type, result))
         } else {
@@ -388,6 +383,7 @@ where
     }
 
     /// Wait for a specific response type with timeout
+    #[allow(dead_code)]
     fn wait_response<D: embedded_hal::delay::DelayNs>(
         &mut self,
         expected_cmd: Command,
@@ -420,7 +416,10 @@ where
             delay.delay_ms(10);
         }
         #[cfg(feature = "defmt")]
-        defmt::warn!("wait_response timeout, INT triggered {} times", has_data_hits);
+        defmt::warn!(
+            "wait_response timeout, INT triggered {} times",
+            has_data_hits
+        );
         Err(Error::Timeout)
     }
 
@@ -484,10 +483,7 @@ where
                                     }
                                     WifiEvent::ScanDone => {
                                         #[cfg(feature = "defmt")]
-                                        defmt::info!(
-                                            "Scan complete, found {} APs",
-                                            results.count
-                                        );
+                                        defmt::info!("Scan complete, found {} APs", results.count);
                                         return Ok(results);
                                     }
                                     _ => {
@@ -502,7 +498,11 @@ where
                         // Response to scan command
                         if let Some(header) = ResponseHeader::from_bytes(&rx_buf) {
                             #[cfg(feature = "defmt")]
-                            defmt::debug!("Scan: Response cmd={}, result={}", header.cmd, header.result);
+                            defmt::debug!(
+                                "Scan: Response cmd={}, result={}",
+                                header.cmd,
+                                header.result
+                            );
                             if header.cmd == Command::Scan as u32 && !header.is_success() {
                                 return Err(Error::CommandFailed);
                             }
@@ -601,7 +601,11 @@ where
                     DataType::Resp => {
                         if let Some(header) = ResponseHeader::from_bytes(&rx_buf) {
                             #[cfg(feature = "defmt")]
-                            defmt::debug!("join: resp cmd={}, result={}", header.cmd, header.result);
+                            defmt::debug!(
+                                "join: resp cmd={}, result={}",
+                                header.cmd,
+                                header.result
+                            );
 
                             if header.cmd == Command::Join as u32 && !header.is_success() {
                                 return Err(Error::CommandFailed);
@@ -636,8 +640,7 @@ where
             let (len, data_type, _) = self.receive(&mut rx_buf, delay)?;
 
             if len > 0 && data_type == DataType::Callback && len >= 4 {
-                let event_cmd =
-                    u32::from_le_bytes([rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3]]);
+                let event_cmd = u32::from_le_bytes([rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3]]);
 
                 if let Ok(WifiEvent::StaDisconnected) = WifiEvent::try_from(event_cmd) {
                     #[cfg(feature = "defmt")]
@@ -678,8 +681,7 @@ where
 
             // Check for disconnect event
             if data_type == DataType::Callback && len >= 4 {
-                let event_cmd =
-                    u32::from_le_bytes([rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3]]);
+                let event_cmd = u32::from_le_bytes([rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3]]);
                 if let Ok(WifiEvent::StaDisconnected) = WifiEvent::try_from(event_cmd) {
                     #[cfg(feature = "defmt")]
                     defmt::warn!("drain: detected disconnect event");
