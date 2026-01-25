@@ -432,12 +432,136 @@ loop {
 
 ---
 
+## 异步驱动 (Async Driver)
+
+### 架构设计
+
+异步驱动采用与 Embassy cyw43 (WiFi) 驱动类似的分离式架构：
+
+| 组件 | 文件 | 说明 |
+|------|------|------|
+| `State` | `async_device.rs` | 共享状态，包含 channel 和 ioctl 状态 |
+| `NetDriver` | `async_device.rs` | 实现 `embassy-net-driver-channel` 接口 |
+| `Control` | `async_control.rs` | WiFi 控制接口 (init/connect/disconnect/scan) |
+| `Runner` | `async_runner.rs` | SPI 通信任务，独立运行处理收发 |
+| `IoctlState` | `async_ioctl.rs` | 命令/响应的异步同步机制 |
+
+### 使用示例
+
+```rust
+use rw007::{new_async, State, Control, Runner, Security};
+use static_cell::StaticCell;
+
+static STATE: StaticCell<State> = StaticCell::new();
+
+#[embassy_executor::main]
+async fn main(spawner: Spawner) {
+    let state = STATE.init(State::new());
+    let (device, mut control, runner) = new_async(state, spi, rst);
+
+    // Spawn runner task
+    spawner.spawn(wifi_task(runner)).unwrap();
+
+    // Initialize
+    control.init().await.unwrap();
+
+    // Connect to WiFi
+    control.connect("SSID", "password", Security::Wpa2Psk).await.unwrap();
+
+    // Use device with embassy_net::Stack
+    let stack = Stack::new(device, config, resources, seed);
+}
+
+#[embassy_executor::task]
+async fn wifi_task(runner: Runner<'static, SPI, RST, INT, CS>) -> ! {
+    runner.run().await
+}
+```
+
+### 实现细节
+
+1. **Cache-Line 对齐**: 使用 64 字节对齐的 buffer 避免 DMA 缓存问题
+2. **两阶段 SPI 协议**: 与阻塞驱动相同的协议实现
+3. **Ioctl 机制**: 使用 `Signal` 实现命令/响应的异步等待
+4. **网络数据通道**: 使用 `embassy-net-driver-channel` 的 RX/TX channel
+
+### 当前状态
+
+- [x] Runner SPI 通信循环
+- [x] Control 基础命令 (init/get_version/get_mac)
+- [x] Control WiFi 操作 (connect/disconnect)
+- [x] 网络数据收发测试 ✅
+- [x] 与 embassy-net 集成测试 ✅
+- [ ] Control scan 实现
+
+### 测试程序
+
+测试程序位于 `hpm-hal/examples/hpm6750evkmini/src/bin/`:
+
+| 文件 | 说明 |
+|------|------|
+| `rw007_simple.rs` | 基础 SPI 通信测试 |
+| `rw007_wifi_scan.rs` | WiFi 扫描测试 (阻塞) |
+| `rw007_wifi_join.rs` | WiFi 连接测试 (阻塞) |
+| `rw007_async.rs` | 异步驱动基础测试 |
+| `rw007_tcp_echo.rs` | **TCP Echo 服务器** - 完整网络栈集成测试 |
+
+**TCP Echo 测试结果**:
+- WiFi 连接: ✅ WPA2-PSK
+- DHCP: ✅ 自动获取 IP
+- TCP 服务器: ✅ 监听端口 1234
+- 数据收发: ✅ Echo 回显正常
+
+---
+
+## GitHub CI
+
+已配置 `.github/workflows/ci.yml`，包含：
+
+| Job | 说明 |
+|-----|------|
+| fmt | 代码格式检查 (`cargo fmt --check`) |
+| clippy | 代码质量检查，所有 feature 组合 |
+| build | Release 编译，矩阵测试所有 feature 组合 |
+
+**目标平台**: `riscv32imac-unknown-none-elf`
+
+**Feature 矩阵**:
+- `default` (无 feature)
+- `defmt` (日志支持)
+- `async` (异步驱动)
+- `defmt,async` (全部)
+
+---
+
+## 代码统计
+
+| 模块 | 行数 | 说明 |
+|------|------|------|
+| `device.rs` | 797 | 阻塞驱动核心 |
+| `async_runner.rs` | 684 | 异步 SPI 任务 |
+| `commands.rs` | 420 | 命令定义与解析 |
+| `types.rs` | 340 | 数据类型 |
+| `async_control.rs` | 297 | 异步控制接口 |
+| `protocol.rs` | 262 | SPI 协议定义 |
+| `async_ioctl.rs` | 190 | Ioctl 状态机 |
+| `async_device.rs` | 139 | 异步设备封装 |
+| `lib.rs` | 95 | 模块导出 |
+| `error.rs` | 37 | 错误类型 |
+| **总计** | **3261** | |
+
+---
+
 ## 待完成任务
 
 - [x] 测试 WiFi 连接功能 (`join`)
 - [x] 测试断开连接功能 (`disconnect`)
-- [ ] 添加异步模式支持 (Embassy)
-- [ ] 集成网络协议栈 (smoltcp/lwIP) 实现 TCP/UDP
+- [x] 添加异步模式支持 (Embassy) - 基础框架完成
+- [x] 添加 GitHub CI
+- [x] 集成网络协议栈 (embassy-net) 实现 TCP/UDP ✅
+- [x] 网络数据收发测试 ✅ (`rw007_tcp_echo.rs`)
+- [x] 清理未使用的 `wait_response` 函数 (已添加 `#[allow(dead_code)]`)
+- [ ] 异步驱动 scan 实现
 - [ ] 优化扫描超时处理
 - [ ] 添加错误重试机制
-- [ ] 清理未使用的 `wait_response` 函数
+- [ ] 发布到 crates.io
